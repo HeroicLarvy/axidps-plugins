@@ -4,7 +4,9 @@ release `<id>@<version>` (existing mirrors are never replaced), lists new releas
 plugin's own repo that ask for nothing new (auto_list; the mirror release notes record them), then builds and signs the index
 and replaces the assets of release `index` when the index changed.
 
-Environment: GH_TOKEN, REPO, INDEX_KEY (the index key PEM, from the Actions secret)."""
+Environment: GH_TOKEN, REPO, INDEX_KEY (the index key PEM, from the Actions secret), and
+optionally PACKAGES, a folder of mirrored zips kept between runs (the workflow caches it) so they
+aren't downloaded again, which would add to their download counts."""
 
 import json
 import os
@@ -25,8 +27,34 @@ def warn(msg):
     print(f"::warning::{lib.log_safe(msg)}")
 
 
-def mirrored(repo, tag, name, packages):
-    """Downloads the existing mirror into `packages`; False if there's no mirror yet."""
+# Zips downloaded or mirrored this run: the cache folder needs saving when there are any.
+fetched = []
+
+
+def previous_hashes(index):
+    """`{mirror tag: sha256}` of every version (public, preview, hidden) in the previous index."""
+    out = {}
+    listings = list(index.get("plugins") or []) + list(index.get("preview") or [])
+    for listing in listings:
+        for key in ("versions", "preview_versions"):
+            for v in listing.get(key) or []:
+                out[lib.mirror_tag(listing["id"], v["version"])] = v["sha256"]
+    return out
+
+
+def mirrored(repo, tag, name, packages, known=None, release_tags=()):
+    """Makes sure `packages` has the existing mirror; False if there's no mirror yet. A zip
+    already in `packages` (the cache) is used as it is, unless the previous index lists a
+    different hash for it or its release is gone (`release_tags` is every release tag the run
+    fetched), so a cached run downloads nothing and adds no download counts."""
+    cached = os.path.join(packages, tag + ".zip")
+    if os.path.isfile(cached) and tag in release_tags:
+        with open(cached, "rb") as f:
+            have = lib.sha256_hex(f.read())
+        want = (known or {}).get(tag)
+        if want is None or want == have:
+            return True
+        warn(f"{tag}: cached zip doesn't match the published index; downloading it again")
     try:
         rel = gh_json(f"repos/{repo}/releases/tags/{tag}")
     except Missing:
@@ -35,7 +63,8 @@ def mirrored(repo, tag, name, packages):
         raise RuntimeError(f"release {tag} has no {name}; fix it by hand")
     with tempfile.TemporaryDirectory() as d:
         gh("release", "download", tag, "-R", repo, "-p", name, "-D", d)
-        shutil.move(os.path.join(d, name), os.path.join(packages, tag + ".zip"))
+        shutil.move(os.path.join(d, name), cached)
+    fetched.append(tag)
     return True
 
 
@@ -68,6 +97,7 @@ def mirror(repo, entry, v, packages, sha, auto=False, tree=None):
         gh("release", "create", tag, named, "-R", repo, "--target", sha, "--latest=false",
            "--title", f"{pid} {ver}", "--notes", notes)
         shutil.copy(named, os.path.join(packages, tag + ".zip"))
+    fetched.append(tag)
     print(lib.log_safe(f"mirrored {pid} {ver}{' (auto-listed)' if auto else ''}"))
     return True
 
@@ -106,6 +136,33 @@ def auto_marked(releases):
                   and all(isinstance(x, str) for x in v.values()))
             if ok:
                 out.setdefault(pid, []).append({k: v[k] for k in ("version", "tag", "asset")})
+    return out
+
+
+RELEASES_JQ = ".[] | {tag_name, body, assets: [.assets[] | {name, download_count}]}"
+
+
+def releases(repo):
+    """Every release of `repo`: its tag, notes, and each asset's name and download count."""
+    return pr_check.gh_lines(f"repos/{repo}/releases?per_page=100", "--jq", RELEASES_JQ)
+
+
+def counts_of(releases):
+    """`{tag: downloads}` of the zip of each mirror release `<id>@<version>`."""
+    out = {}
+    for rel in releases:
+        if not isinstance(rel, dict):
+            continue
+        tag, assets = rel.get("tag_name"), rel.get("assets")
+        if not isinstance(tag, str) or "@" not in tag or not isinstance(assets, list):
+            continue
+        name = lib.asset_name(*tag.split("@", 1))
+        for a in assets:
+            if not isinstance(a, dict) or a.get("name") != name:
+                continue
+            n = a.get("download_count")
+            if isinstance(n, int) and not isinstance(n, bool):
+                out[tag] = n
     return out
 
 
@@ -180,28 +237,54 @@ def entries():
 
 def main(env):
     repo, sha = env["REPO"], env["GITHUB_SHA"]
-    with tempfile.TemporaryDirectory() as packages, tempfile.TemporaryDirectory() as prev, \
+    cache = env.get("PACKAGES")
+    if cache:
+        os.makedirs(cache, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as prev, \
             tempfile.TemporaryDirectory() as out:
-        marked = auto_marked(pr_check.gh_lines(f"repos/{repo}/releases?per_page=100",
-                                               "--jq", ".[] | {tag_name, body}"))
-        for entry in entries():
-            entry = with_auto(entry, marked)
-            for v in entry["versions"]:
-                tag = lib.mirror_tag(entry["id"], v["version"])
-                if not mirrored(repo, tag, lib.asset_name(entry["id"], v["version"]), packages):
-                    mirror(repo, entry, v, packages, sha)
-            for v, tree in auto_list(env, entry, packages):
-                mirror(repo, entry, v, packages, sha, auto=True, tree=tree)
-            write_entry(entry)
+        packages = cache or tmp
         previous = os.path.join(prev, "index.json")
         try:
             gh("release", "download", "index", "-R", repo, "-p", "index.json", "-D", prev)
             have_release = True
         except (Missing, RuntimeError):
             have_release = False
+        try:
+            with open(previous, encoding="utf-8") as f:
+                known = previous_hashes(json.load(f))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            known = {}
+        del fetched[:]
+        rels = releases(repo)
+        marked = auto_marked(rels)
+        # Download counts for popularity; without them build_index carries the old values.
+        counts_args = []
+        try:
+            counts_path = os.path.join(prev, "counts.json")
+            with open(counts_path, "w", encoding="utf-8") as f:
+                json.dump(counts_of(rels), f)
+            counts_args = ["--counts", counts_path]
+        except Exception as e:  # noqa: BLE001 - popularity never stops a publish
+            warn(f"download counts left out: {e}")
+        release_tags = {r["tag_name"] for r in rels if isinstance(r, dict)}
+        try:
+            for entry in entries():
+                entry = with_auto(entry, marked)
+                for v in entry["versions"]:
+                    tag = lib.mirror_tag(entry["id"], v["version"])
+                    if not mirrored(repo, tag, lib.asset_name(entry["id"], v["version"]),
+                                    packages, known, release_tags):
+                        mirror(repo, entry, v, packages, sha)
+                for v, tree in auto_list(env, entry, packages):
+                    mirror(repo, entry, v, packages, sha, auto=True, tree=tree)
+                write_entry(entry)
+        finally:
+            if fetched and env.get("GITHUB_OUTPUT"):
+                with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                    f.write("new_packages=true\n")
         r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "build_index.py"),
                             "--root", ".", "--packages", packages, "--out", out,
-                            "--previous", previous], check=False)
+                            "--previous", previous, *counts_args], check=False)
         if r.returncode != 0:
             return 1
         new = os.path.join(out, "index.json")
